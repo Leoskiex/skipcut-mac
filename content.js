@@ -1,9 +1,50 @@
-// content.js
+// content.js  (v1.5.0)
+// 1) "SkipCut" badge on video thumbnails  2) "不收" badge = YouTube "Not interested" + hide the card.
+//
+// 不收 works by driving YouTube's own UI: open the card's ⋮ menu, click the "Not interested /
+// 不感興趣" item, then hide the card. (Old approach POSTed a feedbackToken to /youtubei/v1/feedback
+// by hand; that needs YouTube's auth headers and the DOM it relied on is gone, so it silently failed.)
 
 const SKIPCUT_BADGE_CLASS = 'skipcut-shortcut-badge';
 const SKIPCUT_BADGE_ATTR = 'data-skipcut-badge-bound';
 const NI_BADGE_CLASS = 'skipcut-ni-badge';
+const NI_CARD_ATTR = 'data-skipcut-ni-card';
+const NI_HIDDEN_ATTR = 'data-skipcut-hidden';
+const NI_BUSY_CLASS = 'skipcut-ni-busy';
 const NI_KEY = 'skipcut:notInterested';
+const NI_MAX_STORED = 3000;
+
+// "Not interested" label in en / zh-Hant / zh-Hans / ja / ko
+const NI_TEXT_RE = /不感興趣|不感兴趣|not interested|興味なし|관심\s?없음/i;
+// aria-label of the ⋮ button
+const MENU_LABEL_RE = /^(more actions|action menu|more|更多動作|更多操作|更多選項|更多选项|動作選單|操作選單|動作選項|更多)$/i;
+
+// outer wrappers (old renderers + home grid item) / new view-model cards
+const OUTER_CARD_SEL = [
+  'ytd-rich-item-renderer', 'ytd-compact-video-renderer', 'ytd-video-renderer',
+  'ytd-grid-video-renderer', 'ytd-compact-rich-item-renderer'
+].join(',');
+const INNER_CARD_SEL = [
+  'yt-lockup-view-model', 'ytm-shorts-lockup-view-model-v2', 'ytm-shorts-lockup-view-model'
+].join(',');
+const ANY_CARD_SEL = INNER_CARD_SEL + ',' + OUTER_CARD_SEL;
+
+const MENU_BUTTON_SELECTORS = [
+  '.yt-lockup-metadata-view-model__menu-button button',
+  '.yt-lockup-metadata-view-model-wiz__menu-button button',
+  '.ytLockupMetadataViewModelMenuButton button',
+  '.shortsLockupViewModelHostOutsideMetadataMenu button',
+  '.shortsLockupViewModelHostMetadataMenu button',
+  'ytd-menu-renderer yt-icon-button button',
+  'ytd-menu-renderer button#button',
+  'ytd-menu-renderer button'
+];
+
+const MENU_ITEM_SEL = [
+  'yt-list-item-view-model', 'ytd-menu-service-item-renderer', 'ytd-menu-navigation-item-renderer',
+  'tp-yt-paper-item', '[role="menuitem"]', '[role="option"]'
+].join(',');
+const POPUP_SEL = 'ytd-popup-container, tp-yt-iron-dropdown, yt-sheet-view-model, ytd-menu-popup-renderer';
 
 function videoIdOf(rawUrl) {
   try {
@@ -17,248 +58,260 @@ function videoIdOf(rawUrl) {
   }
 }
 
-// pierce polymer shadow roots, bounded
-function deepFind(scope, test, cap) {
-  if (!scope) return null;
-  const seen = [];
-  const walk = (node) => {
-    for (const el of node.children || []) {
-      if (seen.length++ >= cap) return null;
-      if (test(el)) return el;
-      if (el.shadowRoot) { const r = walk(el.shadowRoot); if (r) return r; }
-    }
-    return null;
-  };
-  return walk(scope);
-}
+/* ---------------- storage (all guarded: extension may be reloaded under a live tab) ---------------- */
 
-// YouTube's own "不感興趣 / Not interested" item, and its data-feedback-token
-function findDismissInfo(card) {
-  const root = card && card.closest ? (card.closest('rich-item') || card) : card;
-  let hit = null;
-  const seen = [];
-  const walk = (node) => {
-    for (const el of node.children || []) {
-      if (seen.length++ >= 400) return;
-      if (!hit && el.hasAttribute && el.hasAttribute('data-feedback-token')) {
-        const aria = (el.getAttribute && el.getAttribute('aria-label')) || '';
-        const t = (el.textContent || '').trim();
-        if (/不感興趣|not interested/i.test(aria) || /不感興趣|not interested/i.test(t)) hit = el;
-      }
-      if (el.shadowRoot) walk(el.shadowRoot);
-    }
-  };
-  walk(root);
-  return hit;
-}
+let niSet = new Set();
 
-// collect all elements, piercing every open shadow root (bounded)
-function allElements(root, cap) {
-  const out = [];
-  const q = [root];
-  while (q.length && out.length < cap) {
-    const node = q.shift();
-    if (!node) continue;
-    for (const el of node.children || []) {
-      if (out.length >= cap) return out;
-      out.push(el);
-      if (el.shadowRoot) q.push(el.shadowRoot);
-    }
-  }
-  return out;
-}
-
-// force the watch-page player's control bar (and its ⋮ button) to render
-function revealPlayerControls() {
-  return new Promise((resolve) => {
-    const p = document.querySelector('ytd-player');
-    const hover = (el) => {
-      if (!el) return;
-      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-      el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-    };
-    // the <video> lives in the shadow root; p.video is the real element
-    hover(p ? p.video : null);
-    hover(document.querySelector('video'));
-    hover(p ? p.querySelector('#player') : null);
-    hover(p);
-    // also poke the shadow control bar directly
-    if (p && p.shadowRoot) {
-      hover(p.shadowRoot.querySelector('#controls, #ytd-watch-ability-renderer #actions'));
-    }
-    setTimeout(resolve, 350);
-  });
-}
-
-// the "更多 / More" context-menu button (3-dot). Works on feed cards AND the watch-page player.
-function findMenuButton(card) {
-  const match = (el) => {
-    if (!el.hasAttribute) return false;
-    if (el.id === 'ytp-context-menu-button' ||
-        el.classList && el.classList.contains('ytp-context-menu-button')) return true;
-    const aria = (el.getAttribute && el.getAttribute('aria-label')) || '';
-    return el.tagName === 'BUTTON' && /^(更多|More)$/i.test(aria.trim());
-  };
-  // watch page fast path: look straight in ytd-player's shadow root (small, won't exhaust a big BFS)
-  const p = document.querySelector('ytd-player');
-  if (p && p.shadowRoot) {
-    const inShadow = allElements(p.shadowRoot, 4000);
-    const hit = inShadow.find(match);
-    if (hit) return hit;
-    const btns = inShadow.filter((e) => e.tagName === 'BUTTON');
-    const labels = btns.slice(0, 14).map((e) => (e.getAttribute('aria-label') || e.id || e.className || '?').toString().slice(0, 28));
-    console.log('[skipcut] player shadow: buttons=', btns.length, 'labels=', JSON.stringify(labels));
-  } else {
-    console.log('[skipcut] player shadow: player=', !!p, 'shadowRoot=', !!(p && p.shadowRoot));
-  }
-  // feed cards / other: full-document shadow-piercing search
-  const roots = [document.documentElement];
-  if (card) roots.unshift(card);
-  for (const root of roots) {
-    const pool = allElements(root, 6000);
-    const hit = pool.find(match);
-    if (hit) return hit;
-  }
-  return null;
-}
-
-// menu items (with data-feedback-token) appear once the menu opens — may be in a shadow root
-function findTokenInDoc() {
-  const pool = allElements(document.documentElement, 8000);
-  for (const el of pool) {
-    if (el.hasAttribute && el.hasAttribute('data-feedback-token')) {
-      const t = (el.textContent || '').trim();
-      if (/不感興趣|not interested/i.test(t) || /不感興趣|not interested/i.test(el.getAttribute('aria-label') || '')) return el;
-    }
-  }
-  return null;
-}
-
-function waitForToken(ms) {
-  return new Promise((resolve) => {
-    const t0 = Date.now();
-    const iv = setInterval(() => {
-      const el = findTokenInDoc();
-      if (el) { clearInterval(iv); resolve(el); }
-      else if (Date.now() - t0 >= ms) { clearInterval(iv); resolve(null); }
-    }, 80);
-  });
-}
-
-// find the "not interested" feedback token in the page's ytInitialData (watch page, where the
-// player shadow root is closed and unreachable). Tokens are near their label in the JSON.
-function findTokenInData() {
+function storageGet(cb) {
   try {
-    let data = window.ytInitialData;
-    if (!data) {
-      const m = document.documentElement.innerHTML.match(/ytInitialData\s*=\s*(\{.+?\})\s*;?\s*<\/script>/s)
-        || document.documentElement.innerHTML.match(/ytInitialData\s*=\s*(\{.+?\})\s*;/s);
-      if (!m) return null;
-      data = JSON.parse(m[1]);
+    chrome.storage.local.get({ [NI_KEY]: {} }, (res) => cb((res && res[NI_KEY]) || {}));
+  } catch (e) { cb({}); }
+}
+
+function rememberNotInterested(vid) {
+  if (!vid) return;
+  niSet.add(vid);
+  storageGet((cur) => {
+    const next = Object.assign({}, cur, { [vid]: Date.now() });
+    const keys = Object.keys(next);
+    if (keys.length > NI_MAX_STORED) {
+      keys.sort((a, b) => (next[a] || 0) - (next[b] || 0))
+        .slice(0, keys.length - NI_MAX_STORED).forEach((k) => delete next[k]);
     }
-    const labels = Array.isArray(data) ? data : Object.values(data);
-    const s = JSON.stringify(labels);
-    let best = null, bestIdx = Infinity, bestGap = Infinity;
-    const tokenRe = /"feedbackToken"\s*:\s*"([^"]{20,})"/g;
-    let tm;
-    const positions = [];
-    while ((tm = tokenRe.exec(s)) !== null) positions.push({ i: tm.index, tok: tm[1] });
-    // find the label, then the nearest feedbackToken on EITHER side (same menu item)
-    for (const lab of ['不感興趣', 'Not interested', 'not interested', 'NotInterested']) {
-      let idx = 0;
-      while (true) {
-        idx = s.indexOf(lab, idx);
-        if (idx < 0) break;
-        // nearest token before and after the label
-        let before = null, after = null;
-        for (const p of positions) {
-          if (p.i < idx && (before === null || p.i > before.i)) before = p;
-          if (p.i > idx && (after === null || p.i < after.i)) after = p;
-        }
-        const cand = [
-          before && { gap: idx - before.i, tok: before.tok },
-          after && { gap: after.i - idx, tok: after.tok }
-        ].filter(Boolean).sort((a, b) => a.gap - b.gap)[0];
-        if (cand && cand.gap < 6000 && cand.gap < bestGap) {
-          best = cand.tok; bestGap = cand.gap; bestIdx = idx;
-        }
-        idx += lab.length;
-      }
-    }
-    return best;
-  } catch (e) {
-    return null;
+    try { chrome.storage.local.set({ [NI_KEY]: next }); } catch (e) { /* ignore */ }
+  });
+}
+
+function loadNiSet() {
+  storageGet((cur) => { niSet = new Set(Object.keys(cur)); scheduleScan(); });
+}
+
+/* ---------------- DOM helpers ---------------- */
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function isShown(el) {
+  if (!el || !el.isConnected) return false;
+  const rects = el.getClientRects();
+  return !!(rects && rects.length > 0);
+}
+
+function innerCardOf(el) {
+  return (el.closest && (el.closest(INNER_CARD_SEL) || el.closest(OUTER_CARD_SEL))) || null;
+}
+
+// what to hide: the outer grid item when it holds just this one card, else the card itself
+function hideTargetOf(card) {
+  const outer = card.closest(OUTER_CARD_SEL);
+  if (outer && outer !== card) {
+    const inners = outer.querySelectorAll(INNER_CARD_SEL);
+    if (inners.length <= 1) return outer;
   }
+  return card;
+}
+
+function isThumbAnchor(a) {
+  if (!a) return false;
+  if (a.id === 'thumbnail') return true;
+  if (a.querySelector && a.querySelector('yt-thumbnail-view-model, ytd-thumbnail, yt-image, img')) return true;
+  return /content-image|contentimage|thumbnail/i.test(a.className && a.className.toString ? a.className.toString() : '');
+}
+
+/* ---------------- find the ⋮ button / the "Not interested" item ---------------- */
+
+function findMenuButton(card) {
+  for (const sel of MENU_BUTTON_SELECTORS) {
+    const b = card.querySelector(sel);
+    if (b && !b.classList.contains(NI_BADGE_CLASS) && !b.classList.contains(SKIPCUT_BADGE_CLASS)) return b;
+  }
+  // fallback: anything labelled "More actions / 更多動作 / 動作選單"
+  const cands = card.querySelectorAll('button, yt-icon-button, [role="button"]');
+  for (const el of cands) {
+    if (el.classList.contains(NI_BADGE_CLASS) || el.classList.contains(SKIPCUT_BADGE_CLASS)) continue;
+    const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+    if (MENU_LABEL_RE.test(label)) return el.tagName === 'BUTTON' ? el : (el.querySelector('button') || el);
+  }
+  return null;
+}
+
+function findNotInterestedItem() {
+  const items = document.querySelectorAll(MENU_ITEM_SEL);
+  for (const el of items) {
+    if (!el.closest(POPUP_SEL)) continue;
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 40 || !NI_TEXT_RE.test(text)) continue;
+    if (!isShown(el)) continue;
+    return el;
+  }
+  return null;
+}
+
+function anyMenuItemShown() {
+  for (const el of document.querySelectorAll(MENU_ITEM_SEL)) {
+    if (el.closest(POPUP_SEL) && isShown(el)) return true;
+  }
+  return false;
+}
+
+// resolves with fn() as soon as it returns truthy (MutationObserver + light polling), or null on timeout
+function waitFor(fn, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    let mo = null;
+    let iv = null;
+    let to = null;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      if (mo) mo.disconnect();
+      clearInterval(iv);
+      clearTimeout(to);
+      resolve(v);
+    };
+    const check = () => { const v = fn(); if (v) finish(v); };
+    check();
+    if (done) return;
+    mo = new MutationObserver(check);
+    mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+    iv = setInterval(check, 80);
+    to = setTimeout(() => finish(null), timeoutMs);
+  });
+}
+
+function fireMouse(el, type) {
+  el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, view: window }));
 }
 
 function closeMenus() {
-  const esc = (el) => {
-    if (!el) return;
-    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
-  };
+  const esc = (t) => t && t.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true, composed: true
+  }));
   esc(document);
   esc(document.activeElement);
-  const p = document.querySelector('ytd-player');
-  if (p && p.shadowRoot) esc(p.shadowRoot);
+  setTimeout(() => {
+    if (anyMenuItemShown() && document.body) document.body.click();
+  }, 150);
 }
 
-// page's own innertube key + context (never from outside, never stored)
-function appInnerTube() {
-  const app = document.querySelector('ytd-app');
-  if (!app) return null;
-  const key = app.getAttribute('innertube-api-key') || app.innertubeApiKey || '';
-  if (!key) return null;
-  let context = null;
+/* ---------------- the actual 不收 action ---------------- */
+
+let niBusy = false;
+
+// -> 'ok' | 'busy' | 'no-menu' | 'no-item'
+async function dismissViaMenu(card) {
+  if (niBusy) return 'busy';
+  const menuBtn = findMenuButton(card);
+  if (!menuBtn) return 'no-menu';
+  niBusy = true;
+  document.documentElement.classList.add(NI_BUSY_CLASS);   // hide the flashing popup while we drive it
   try {
-    const raw = app.getAttribute('innertube-context') || app.innertubeContext || '';
-    if (raw) context = JSON.parse(raw);
-  } catch (e) { context = null; }
-  return { key, context };
-}
-
-// call YouTube's own feedback endpoint with the card's token
-function sendNotInterested(token, pill) {
-  const it = appInnerTube();
-  if (!it) {
-    console.log('[skipcut] feedback skipped: no innertube key/context on <ytd-app>');
-    pill.textContent = '已不收'; pill.style.color = '#8b9bb0';
-    pill.title = '本地已標記；找不到 innertube key，無法回報 YouTube';
-    return;
+    menuBtn.click();
+    let item = await waitFor(findNotInterestedItem, 1500);
+    if (!item) {
+      // some builds ignore a bare click(); replay a full pointer sequence once
+      ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach((t) => fireMouse(menuBtn, t));
+      item = await waitFor(findNotInterestedItem, 2000);
+    }
+    if (!item) {
+      closeMenus();
+      return 'no-item';
+    }
+    (item.closest('button') || item).click();
+    await sleep(120);
+    closeMenus();
+    return 'ok';
+  } finally {
+    setTimeout(() => document.documentElement.classList.remove(NI_BUSY_CLASS), 400);
+    niBusy = false;
   }
-  console.log('[skipcut] innertube key ok:', (it.key || '').slice(0, 8) + '…', '| context client:', it.context && it.context.client && it.context.client.clientName || '(default)');
-  const ver = it.context && it.context.client && it.context.client.clientVersion;
-  const context = it.context || {
-    client: { clientName: 'WEB', clientVersion: ver || '2.20260101.00.00', hl: document.documentElement.lang || 'zh-TW' }
-  };
-  fetch(`https://www.youtube.com/youtubei/v1/feedback?key=${encodeURIComponent(it.key)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({ context, feedbackToken: token, isFeedbackGiven: true })
-  }).then((r) => {
-    return r.text().then((txt) => {
-      console.log('[skipcut] feedback http', r.status, (txt || '').slice(0, 300));
-      if (!r.ok) throw new Error('http ' + r.status + ' ' + txt.slice(0, 160));
-      return JSON.parse(txt || '{}');
-    });
-  }).then(() => {
-    // success: label -> 已不收, soft green tint marks it as sent to YouTube
-    pill.textContent = '已不收';
-    pill.style.color = '#7fd6a1';
-    pill.title = `已回報 YouTube（${new Date().toLocaleTimeString()}）`;
-  }).catch((e) => {
-    const msg = (e && (e.message || String(e))) || 'unknown';
-    const blocked = /failed|network|abort|timeout|blocked/i.test(msg);
-    console.log('[skipcut] feedback POST failed:', msg, blocked ? '(likely blocked by an ad/content blocker — allowlist youtube.com / *stats*, *feedback* in uBlock)' : '(check the token / key)');
-    pill.textContent = '已不收';
-    pill.style.color = '#8b9bb0';
-    pill.title = '本地已標記；YouTube 回報失敗（可能被擴展攔截），可用卡片的 ⋮ 手動處理';
-  });
 }
 
-function notInterestedStore(cb) {
-  chrome.storage.local.get({ [NI_KEY]: {} }, (res) => cb((res && res[NI_KEY]) || {}));
+function hideCard(card, vid) {
+  const target = hideTargetOf(card);
+  target.style.setProperty('display', 'none', 'important');
+  target.setAttribute(NI_HIDDEN_ATTR, vid || '1');
 }
+
+function ensureStyle() {
+  if (document.getElementById('skipcut-ni-style')) return;
+  const st = document.createElement('style');
+  st.id = 'skipcut-ni-style';
+  st.textContent = `html.${NI_BUSY_CLASS} ytd-popup-container { opacity: 0 !important; }`;
+  (document.head || document.documentElement).appendChild(st);
+}
+
+function flash(btn, text, color, ms) {
+  const oldText = btn.textContent;
+  const oldColor = btn.style.color;
+  btn.textContent = text;
+  btn.style.color = color;
+  if (ms) setTimeout(() => { btn.textContent = oldText; btn.style.color = oldColor; }, ms);
+}
+
+async function onNotInterestedClick(link, card, btn) {
+  const vid = videoIdOf(link.href);
+  if (btn.getAttribute('data-busy')) return;
+  btn.setAttribute('data-busy', '1');
+  flash(btn, '…', '#fff');
+  try {
+    const r = await dismissViaMenu(card);
+    if (r === 'ok') {
+      rememberNotInterested(vid);
+      btn.textContent = '已不收';
+      btn.style.color = '#7fd6a1';
+      hideCard(card, vid);
+    } else if (r === 'busy') {
+      flash(btn, '不收', '#fff');
+    } else {
+      console.log('[skipcut] 不收 failed:', r === 'no-menu' ? 'menu button not found' : '"Not interested" item not found in menu', card);
+      flash(btn, r === 'no-menu' ? '找不到⋮' : '找不到選項', '#ffb4a2', 2000);
+      setTimeout(() => { btn.textContent = '不收'; }, 2000);
+    }
+  } finally {
+    btn.removeAttribute('data-busy');
+  }
+}
+
+function addNotInterestedBadge(link) {
+  if (!link) return;
+  const card = innerCardOf(link);
+  if (!card || card.getAttribute(NI_CARD_ATTR) === 'true') return;
+  card.setAttribute(NI_CARD_ATTR, 'true');
+  ensureStyle();
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = NI_BADGE_CLASS;
+  btn.textContent = '不收';
+  btn.title = '不感興趣：送出 YouTube 的「不感興趣」並從頁面移除';
+
+  Object.assign(btn.style, {
+    position: 'absolute',
+    right: '76px',
+    bottom: '8px',
+    zIndex: '9999',
+    padding: '4px 8px',
+    border: 'none',
+    borderRadius: '999px',
+    cursor: 'pointer',
+    fontSize: '11px',
+    fontWeight: '700',
+    color: '#fff',
+    background: 'rgba(28, 36, 48, 0.92)',
+    boxShadow: '0 2px 8px rgba(0, 0, 0, 0.35)'
+  });
+
+  btn.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    onNotInterestedClick(link, card, btn);
+  });
+
+  link.appendChild(btn);
+}
+
+/* ---------------- SkipCut badge (unchanged behaviour) ---------------- */
 
 function isYoutubeVideoLink(rawUrl) {
   if (!rawUrl) return false;
@@ -283,7 +336,7 @@ function isYoutubeVideoLink(rawUrl) {
   }
 }
 
-function addSkipCutShortcut(link) {
+function addSkipCutShortcut(link, forceNi) {
   if (!link || link.getAttribute(SKIPCUT_BADGE_ATTR) === 'true') return;
   if (!isYoutubeVideoLink(link.href)) return;
 
@@ -332,110 +385,47 @@ function addSkipCutShortcut(link) {
   link.appendChild(badge);
   link.setAttribute(SKIPCUT_BADGE_ATTR, 'true');
 
-  addNotInterestedBadge(link);
+  // 不收 only on real cards, and only on the thumbnail link (not the title link)
+  if (forceNi || isThumbAnchor(link)) addNotInterestedBadge(link);
 }
 
-function addNotInterestedBadge(link) {
-  if (!link || link.getAttribute('data-skipcut-ni-bound') === 'true') return;
-  link.setAttribute('data-skipcut-ni-bound', 'true');   // mark first, synchronously
+/* ---------------- scanning ---------------- */
 
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = NI_BADGE_CLASS;
-  btn.textContent = '不收';
-  btn.title = '標為不收（同時觸發 YouTube 原生 ❌）';
+function onSearchLikePage() {
+  return /^\/(results|playlist|feed\/history)/.test(window.location.pathname);
+}
 
-  Object.assign(btn.style, {
-    position: 'absolute',
-    right: '76px',
-    bottom: '8px',
-    zIndex: '9999',
-    padding: '4px 8px',
-    border: 'none',
-    borderRadius: '999px',
-    cursor: 'pointer',
-    fontSize: '11px',
-    fontWeight: '700',
-    color: '#fff',
-    background: 'rgba(28, 36, 48, 0.92)',
-    boxShadow: '0 2px 8px rgba(0, 0, 0, 0.35)'
-  });
-
-  btn.addEventListener('click', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    event.stopImmediatePropagation();
-
-    const vid = videoIdOf(link.href);
-    if (!vid) return;
-    notInterestedStore((cur) => {
-      const next = Object.assign({}, cur);
-      const on = !next[vid];
-      if (on) next[vid] = 1; else delete next[vid];
-      chrome.storage.local.set({ [NI_KEY]: next });
-
-      // in-place relabel + dim/undim, no rescan
-      btn.textContent = on ? '已不收' : '不收';
-      btn.style.color = on ? '#8b9bb0' : '#fff';
-      const card = link.closest('ytd-compact-rich-item-renderer, ytd-rich-grid-item, rich-item, ytd-grid-video-renderer')
-        || link.parentElement;
-      if (card && card.style) card.style.opacity = on ? '.25' : '1';
-
-      // real signal: POST the card's feedback token to YouTube's own endpoint
-      if (on) {
-        const scope = card || link.parentElement;
-        const item = findDismissInfo(scope);
-        let token = item && item.getAttribute ? item.getAttribute('data-feedback-token') : '';
-        console.log('[skipcut] inline token:', token ? token.slice(0, 32) + '…' : null);
-        if (token) {
-          sendNotInterested(token, btn);
-        } else {
-          // Watch page: the ⋮ button lives in the player's control bar, which only
-          // renders while the controls are showing AND the player's shadow root is
-          // closed to content scripts — so click the ⋮ when reachable (feed cards),
-          // otherwise pull the "not interested" token straight from ytInitialData.
-          revealPlayerControls().then(() => {
-            const menuBtn = findMenuButton(scope);
-            if (menuBtn && typeof menuBtn.click === 'function') {
-              menuBtn.click();
-              waitForToken(4000).then((el) => {
-                closeMenus();
-                const t = (el && el.getAttribute && el.getAttribute('data-feedback-token')) || findTokenInData();
-                console.log('[skipcut] menu token:', t ? t.slice(0, 32) + '…' : null);
-                if (t) sendNotInterested(t, btn);
-                else console.log('[skipcut] no feedback item found in menu');
-              });
-            } else {
-              // player shadow root closed (detail page) — use the data token
-              const t = findTokenInData();
-              console.log('[skipcut] data token:', t ? t.slice(0, 32) + '…' : null);
-              if (t) sendNotInterested(t, btn);
-              else console.log('[skipcut] menu button not found');
-            }
-          });
-        }
-      }
-    });
-  });
-
-  link.appendChild(btn);
-
-  // reflect already-stored state once (single read, label only)
-  notInterestedStore((cur) => {
-    const vid = videoIdOf(link.href);
-    if (vid && cur[vid]) {
-      btn.textContent = '已不收';
-      btn.style.color = '#8b9bb0';
-      const card = link.closest('ytd-compact-rich-item-renderer, ytd-rich-grid-item, rich-item, ytd-grid-video-renderer')
-        || link.parentElement;
-      if (card && card.style) card.style.opacity = '.25';
+function syncHiddenCards() {
+  // un-hide cards YouTube recycled for a different video
+  document.querySelectorAll('[' + NI_HIDDEN_ATTR + ']').forEach((el) => {
+    const marked = el.getAttribute(NI_HIDDEN_ATTR);
+    const a = el.querySelector('a[href*="/watch?v="], a[href*="/shorts/"]');
+    const vid = a ? videoIdOf(a.href) : null;
+    if (vid && marked !== '1' && vid !== marked) {
+      el.style.removeProperty('display');
+      el.removeAttribute(NI_HIDDEN_ATTR);
     }
+  });
+  if (!niSet.size || onSearchLikePage()) return;
+  // hide already-dismissed videos when they show up again
+  document.querySelectorAll(INNER_CARD_SEL).forEach((card) => {
+    const a = card.querySelector('a[href*="/watch?v="], a[href*="/shorts/"]');
+    const vid = a ? videoIdOf(a.href) : null;
+    if (vid && niSet.has(vid)) hideCard(card, vid);
   });
 }
 
 function scanAndInjectShortcuts() {
   const host = window.location.hostname.replace(/^www\./, '');
   if (host !== 'youtube.com' && host !== 'm.youtube.com') return;
+
+  // new cards: pick the thumbnail link of each (yt-lockup-view-model / shorts lockups)
+  document.querySelectorAll(INNER_CARD_SEL).forEach((card) => {
+    if (card.getAttribute(NI_CARD_ATTR) === 'true') return;
+    const links = Array.from(card.querySelectorAll('a[href*="/watch?v="], a[href*="/shorts/"]'));
+    const a = links.find(isThumbAnchor) || links[0];
+    if (a) addSkipCutShortcut(a, true);
+  });
 
   const selectors = [
     'a#thumbnail[href*="/watch?v="]',
@@ -447,7 +437,14 @@ function scanAndInjectShortcuts() {
     'a[href*="/shorts/"][aria-label]'
   ];
 
-  document.querySelectorAll(selectors.join(',')).forEach(addSkipCutShortcut);
+  document.querySelectorAll(selectors.join(',')).forEach((l) => addSkipCutShortcut(l, false));
+  syncHiddenCards();
+}
+
+let scanTimer = null;
+function scheduleScan() {
+  if (scanTimer) return;
+  scanTimer = setTimeout(() => { scanTimer = null; scanAndInjectShortcuts(); }, 150);
 }
 
 document.addEventListener('mousedown', (event) => {
@@ -466,13 +463,19 @@ document.addEventListener('mousedown', (event) => {
   }
 }, true); // Use capture phase to catch the event early
 
+loadNiSet();
+try {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[NI_KEY]) niSet = new Set(Object.keys(changes[NI_KEY].newValue || {}));
+  });
+} catch (e) { /* ignore */ }
+
 scanAndInjectShortcuts();
 
-const observer = new MutationObserver(() => {
-  scanAndInjectShortcuts();
-});
+const observer = new MutationObserver(scheduleScan);
+observer.observe(document.documentElement, { childList: true, subtree: true });
 
-observer.observe(document.documentElement, {
-  childList: true,
-  subtree: true
-});
+// YouTube is a SPA: rescan after in-page navigation
+window.addEventListener('yt-navigate-finish', scheduleScan, true);
+document.addEventListener('yt-navigate-finish', scheduleScan, true);
+document.addEventListener('yt-page-data-updated', scheduleScan, true);
